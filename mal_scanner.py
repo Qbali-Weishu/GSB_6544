@@ -86,18 +86,19 @@ def load_hash_blacklist(hashlist_path):
 
 
 def load_yara_rules(rules_dir):
-    compiled_rules = None
-    yara_enabled = False
+    compiled_rules_list = []
+    total_rule_files = 0
+    failed_rule_files = 0
+    yara_requested = False
     
     if not rules_dir:
-        return compiled_rules, yara_enabled
+        return None, total_rule_files, failed_rule_files, yara_requested
     
-    yara_enabled = True
+    yara_requested = True
     
     if not os.path.exists(rules_dir):
         print(f"\n[!] 错误: YARA规则目录不存在: {rules_dir}")
-        print("    YARA规则扫描将被禁用，仅进行哈希黑名单检测\n")
-        return None, yara_enabled
+        return None, total_rule_files, failed_rule_files, yara_requested
     
     rule_files = []
     for root, dirs, files in os.walk(rules_dir):
@@ -105,55 +106,66 @@ def load_yara_rules(rules_dir):
             if file.endswith('.yar') or file.endswith('.yara'):
                 rule_files.append(os.path.join(root, file))
     
+    total_rule_files = len(rule_files)
+    
     if not rule_files:
         print(f"\n[!] 警告: 未找到任何YARA规则文件在目录: {rules_dir}")
-        print("    YARA规则扫描将被禁用，仅进行哈希黑名单检测\n")
-        return None, yara_enabled
+        return None, total_rule_files, failed_rule_files, yara_requested
     
-    rules_dict = {}
     for rule_file in rule_files:
         try:
             namespace = os.path.splitext(os.path.basename(rule_file))[0]
-            rules_dict[namespace] = rule_file
+            compiled = yara.compile(filepath=rule_file)
+            compiled_rules_list.append({
+                'namespace': namespace,
+                'rules': compiled,
+                'file': rule_file
+            })
+            print(f"  [OK] 加载规则: {rule_file}")
         except Exception as e:
-            print(f"警告: 无法加载规则文件 {rule_file}: {e}")
+            failed_rule_files += 1
+            print(f"  [跳过] 规则文件语法错误: {rule_file}")
+            print(f"         错误: {e}")
     
-    if not rules_dict:
-        print(f"\n[!] 错误: 没有有效的YARA规则文件可加载")
-        print("    YARA规则扫描将被禁用，仅进行哈希黑名单检测\n")
-        return None, yara_enabled
+    success_count = total_rule_files - failed_rule_files
     
-    try:
-        compiled_rules = yara.compile(filepaths=rules_dict)
-        print(f"YARA规则加载成功: {len(rules_dict)} 个规则文件")
-    except Exception as e:
-        print(f"\n[!] 致命错误: YARA规则编译失败")
-        print(f"    错误详情: {e}")
-        print("    提示: 检查规则文件的语法是否正确")
-        print("    YARA规则扫描将被禁用，仅进行哈希黑名单检测\n")
-        return None, yara_enabled
+    if success_count == 0:
+        print(f"\n[!] 警告: 所有 {total_rule_files} 个YARA规则文件都加载失败")
+        return None, total_rule_files, failed_rule_files, yara_requested
+    elif failed_rule_files > 0:
+        print(f"\n[!] 注意: 成功加载 {success_count}/{total_rule_files} 个规则文件, 跳过 {failed_rule_files} 个有问题的文件")
+    else:
+        print(f"\nYARA规则加载成功: {success_count} 个规则文件")
     
-    return compiled_rules, yara_enabled
+    return compiled_rules_list, total_rule_files, failed_rule_files, yara_requested
 
 
-def scan_with_yara(rules, file_path):
+def scan_with_yara(rules_list, file_path):
     matches = []
-    try:
-        results = rules.match(file_path)
-        for match in results:
-            rule_name = match.rule
-            for string_match in match.strings:
-                string_id = string_match.identifier
-                for instance in string_match.instances:
-                    matches.append({
-                        'rule': rule_name,
-                        'offset': instance.offset,
-                        'string_id': string_id,
-                        'content': instance.matched_data
-                    })
-    except Exception as e:
-        print(f"警告: YARA扫描失败 {file_path}: {e}")
-    return matches
+    scan_errors = 0
+    
+    for rule_item in rules_list:
+        try:
+            rules = rule_item['rules']
+            namespace = rule_item['namespace']
+            results = rules.match(file_path)
+            for match in results:
+                rule_name = match.rule
+                for string_match in match.strings:
+                    string_id = string_match.identifier
+                    for instance in string_match.instances:
+                        matches.append({
+                            'rule': rule_name,
+                            'namespace': namespace,
+                            'offset': instance.offset,
+                            'string_id': string_id,
+                            'content': instance.matched_data
+                        })
+        except Exception as e:
+            scan_errors += 1
+            print(f"警告: YARA扫描失败 {file_path}: {e}")
+    
+    return matches, scan_errors
 
 
 def get_target_files(targets, recursive):
@@ -207,7 +219,7 @@ def main():
     print("=" * 60)
     
     hash_blacklist = load_hash_blacklist(hashlist_path)
-    yara_rules, yara_enabled = load_yara_rules(yara_rules_dir)
+    yara_rules_list, total_rule_files, failed_rule_files, yara_requested = load_yara_rules(yara_rules_dir)
     
     target_files = get_target_files(targets, recursive)
     
@@ -218,6 +230,8 @@ def main():
     print(f"\n开始扫描 {len(target_files)} 个文件...\n")
     
     threatened_files = set()
+    unreadable_files = 0
+    yara_scan_error_count = 0
     
     for file_path in target_files:
         file_findings = []
@@ -225,6 +239,7 @@ def main():
         try:
             file_hash = calculate_sha256(file_path)
         except Exception as e:
+            unreadable_files += 1
             print(f"警告: 无法读取文件 {file_path}: {e}")
             continue
         
@@ -237,14 +252,16 @@ def main():
             }
             file_findings.append(finding)
         
-        if yara_rules:
-            yara_matches = scan_with_yara(yara_rules, file_path)
+        if yara_rules_list:
+            yara_matches, scan_errors = scan_with_yara(yara_rules_list, file_path)
+            yara_scan_error_count += scan_errors
             for match in yara_matches:
                 finding = {
                     'file': file_path,
                     'hash': file_hash,
                     'type': 'yara_match',
                     'rule': match['rule'],
+                    'namespace': match.get('namespace', ''),
                     'offset': match['offset'],
                     'string_id': match['string_id'],
                     'message': f"YARA规则命中: {match['rule']} (偏移: {hex(match['offset'])})"
@@ -263,6 +280,26 @@ def main():
     
     print("\n" + "=" * 60)
     print(f"扫描完成. 共扫描 {len(target_files)} 个文件, 发现 {len(threatened_files)} 个威胁文件.")
+    
+    status_messages = []
+    if unreadable_files > 0:
+        status_messages.append(f"{unreadable_files} 个文件无法读取")
+    if yara_scan_error_count > 0:
+        status_messages.append(f"{yara_scan_error_count} 次YARA扫描失败")
+    
+    if yara_requested:
+        if yara_rules_list:
+            success_count = total_rule_files - failed_rule_files
+            if failed_rule_files > 0:
+                status_messages.append(f"YARA规则: {success_count}/{total_rule_files} 个加载成功, {failed_rule_files} 个跳过")
+            else:
+                status_messages.append(f"YARA规则: {success_count} 个加载成功")
+        else:
+            status_messages.append("警告: YARA规则扫描未启用（规则加载失败或无有效规则）")
+    
+    if status_messages:
+        print("状态: " + ", ".join(status_messages))
+    
     print("=" * 60)
 
 
