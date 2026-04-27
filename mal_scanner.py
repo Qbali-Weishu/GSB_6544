@@ -13,8 +13,24 @@ except ImportError:
 
 
 def load_config(config_path):
-    with open(config_path, 'r', encoding='utf-8') as f:
-        return json.load(f)
+    try:
+        with open(config_path, 'r', encoding='utf-8') as f:
+            config = json.load(f)
+        if not isinstance(config, list):
+            print(f"错误: 配置文件格式错误，应为数组格式")
+            sys.exit(1)
+        return config
+    except FileNotFoundError:
+        print(f"错误: 配置文件不存在: {config_path}")
+        print("提示: 确保 mal-config.json 文件存在于程序同目录下")
+        sys.exit(1)
+    except json.JSONDecodeError as e:
+        print(f"错误: 配置文件JSON格式错误: {e}")
+        print("提示: 检查 mal-config.json 的语法是否正确")
+        sys.exit(1)
+    except Exception as e:
+        print(f"错误: 加载配置文件失败: {e}")
+        sys.exit(1)
 
 
 def get_argument_parser(config):
@@ -71,13 +87,17 @@ def load_hash_blacklist(hashlist_path):
 
 def load_yara_rules(rules_dir):
     compiled_rules = None
+    yara_enabled = False
     
     if not rules_dir:
-        return compiled_rules
+        return compiled_rules, yara_enabled
+    
+    yara_enabled = True
     
     if not os.path.exists(rules_dir):
-        print(f"警告: YARA规则目录不存在: {rules_dir}")
-        return compiled_rules
+        print(f"\n[!] 错误: YARA规则目录不存在: {rules_dir}")
+        print("    YARA规则扫描将被禁用，仅进行哈希黑名单检测\n")
+        return None, yara_enabled
     
     rule_files = []
     for root, dirs, files in os.walk(rules_dir):
@@ -86,8 +106,9 @@ def load_yara_rules(rules_dir):
                 rule_files.append(os.path.join(root, file))
     
     if not rule_files:
-        print("警告: 未找到任何YARA规则文件")
-        return compiled_rules
+        print(f"\n[!] 警告: 未找到任何YARA规则文件在目录: {rules_dir}")
+        print("    YARA规则扫描将被禁用，仅进行哈希黑名单检测\n")
+        return None, yara_enabled
     
     rules_dict = {}
     for rule_file in rule_files:
@@ -97,13 +118,22 @@ def load_yara_rules(rules_dir):
         except Exception as e:
             print(f"警告: 无法加载规则文件 {rule_file}: {e}")
     
-    if rules_dict:
-        try:
-            compiled_rules = yara.compile(filepaths=rules_dict)
-        except Exception as e:
-            print(f"错误: YARA规则编译失败: {e}")
+    if not rules_dict:
+        print(f"\n[!] 错误: 没有有效的YARA规则文件可加载")
+        print("    YARA规则扫描将被禁用，仅进行哈希黑名单检测\n")
+        return None, yara_enabled
     
-    return compiled_rules
+    try:
+        compiled_rules = yara.compile(filepaths=rules_dict)
+        print(f"YARA规则加载成功: {len(rules_dict)} 个规则文件")
+    except Exception as e:
+        print(f"\n[!] 致命错误: YARA规则编译失败")
+        print(f"    错误详情: {e}")
+        print("    提示: 检查规则文件的语法是否正确")
+        print("    YARA规则扫描将被禁用，仅进行哈希黑名单检测\n")
+        return None, yara_enabled
+    
+    return compiled_rules, yara_enabled
 
 
 def scan_with_yara(rules, file_path):
@@ -177,7 +207,7 @@ def main():
     print("=" * 60)
     
     hash_blacklist = load_hash_blacklist(hashlist_path)
-    yara_rules = load_yara_rules(yara_rules_dir)
+    yara_rules, yara_enabled = load_yara_rules(yara_rules_dir)
     
     target_files = get_target_files(targets, recursive)
     
@@ -187,7 +217,7 @@ def main():
     
     print(f"\n开始扫描 {len(target_files)} 个文件...\n")
     
-    findings = []
+    threatened_files = set()
     
     for file_path in target_files:
         file_findings = []
@@ -206,7 +236,6 @@ def main():
                 'message': '文件哈希在黑名单中'
             }
             file_findings.append(finding)
-            findings.append(finding)
         
         if yara_rules:
             yara_matches = scan_with_yara(yara_rules, file_path)
@@ -221,9 +250,9 @@ def main():
                     'message': f"YARA规则命中: {match['rule']} (偏移: {hex(match['offset'])})"
                 }
                 file_findings.append(finding)
-                findings.append(finding)
         
         if file_findings:
+            threatened_files.add(file_path)
             print(f"\n[!] 发现威胁: {file_path}")
             print(f"    SHA256: {file_hash}")
             for finding in file_findings:
@@ -233,7 +262,7 @@ def main():
                     print(f"    [YARA规则] 规则: {finding['rule']}, 偏移: {hex(finding['offset'])}")
     
     print("\n" + "=" * 60)
-    print(f"扫描完成. 共扫描 {len(target_files)} 个文件, 发现 {len(findings)} 个威胁.")
+    print(f"扫描完成. 共扫描 {len(target_files)} 个文件, 发现 {len(threatened_files)} 个威胁文件.")
     print("=" * 60)
 
 
