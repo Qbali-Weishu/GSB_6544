@@ -1,0 +1,22 @@
+[
+  {
+    "keyword": "--targets",
+    "desc": "目标文件或目录路径，用于指定需要扫描的文件或文件夹",
+    "default": ""
+  },
+  {
+    "keyword": "--hashlist",
+    "desc": "哈希黑名单文件路径，包含已知恶意文件的SHA256哈希值列表",
+    "default": ""
+  },
+  {
+    "keyword": "--yara-rules",
+    "desc": "YARA规则目录路径，包含用于特征扫描的.yar规则文件",
+    "default": ""
+  },
+  {
+    "keyword": "--recursive",
+    "desc": "是否递归扫描子目录，启用后会扫描目标目录下所有子文件夹",
+    "default": "false"
+  }
+]
